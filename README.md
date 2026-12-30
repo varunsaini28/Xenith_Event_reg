@@ -1,304 +1,186 @@
 # Xenith 2.0
 
-> Registration, payment verification and QR entry for **Xenith 2.0**, a stand-up comedy night presented by [DSC, the Data Science Club](https://dsc-vitb.vercel.app/) of VIT Bhopal.
+Registration, payment verification and QR entry for **Xenith 2.0**, a stand-up comedy night presented by [DSC, the Data Science Club](https://dsc-vitb.vercel.app/) of VIT Bhopal.
 
+A student signs in with their college Google account, pays by UPI, uploads a screenshot and waits for an organiser to check it. Once approved they get a QR ticket, which a volunteer scans at the door. Each ticket works **exactly once**.
 
+## Contents
 
-## Table of contents
-
-1. [Features](#features)
-2. [Architecture](#architecture)
-3. [User flows](#user-flows)
-4. [Tech stack](#tech-stack)
-5. [Project structure](#project-structure)
-6. [Quick start](#quick-start)
-7. [Environment variables](#environment-variables)
-8. [External services setup](#external-services-setup)
-9. [Frontend guide](#frontend-guide)
-10. [Backend guide](#backend-guide)
-11. [API reference](#api-reference)
-12. [Database](#database)
-13. [Security](#security)
-14. [Design system](#design-system)
-15. [Deployment](#deployment)
-16. [Event-day checklist](#event-day-checklist)
-17. [Troubleshooting](#troubleshooting)
-18. [Known issues](#known-issues)
-19. [Contributing](#contributing)
-20. [Team](#team)
-
----
+- [Features](#features)
+- [Architecture](#architecture)
+- [How it works](#how-it-works)
+- [Tech stack](#tech-stack)
+- [Project structure](#project-structure)
+- [Quick start](#quick-start)
+- [Environment variables](#environment-variables)
+- [API reference](#api-reference)
+- [Database](#database)
+- [Security](#security)
+- [Deployment](#deployment)
+- [Event-day checklist](#event-day-checklist)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations](#known-limitations)
+- [Contributing](#contributing)
 
 ## Features
 
-### Students
-- Google sign-in, restricted to `@vitbhopal.ac.in`.
-- Two-step registration: personal details, then UPI payment (QR, transaction ID, screenshot).
-- Upload progress bar. JPG or PNG, up to 5 MB.
-- Dashboard with `PENDING`, `APPROVED` or `REJECTED` status. It refreshes every 30 seconds while waiting.
-- Rejection reason shown, with pre-filled resubmission.
-- QR ticket (downloadable) and a 1080×1920 story card with no QR or contact details.
-
-### Admins
-- Live counts: total, pending, approved, rejected, checked in.
-- Search, filter and paginate registrations.
-- Review each payment screenshot, then approve, reject (with reason) or delete.
-- Approve selected rows, or approve every pending registration at once.
-- Export as CSV, styled Excel or styled PDF.
-- Edit event details and open or close registration.
-- Add or remove volunteers and admins.
-
-### Volunteers
-- Camera QR scanner with a full-screen valid or denied result.
-- Live approved and checked-in counters.
-- Upload a QR image from the gallery (see [Known issues](#known-issues)).
-
----
+| Role | What they can do |
+|---|---|
+| **Student** | Google sign-in (college domain only), register and upload a payment screenshot, track status, resubmit after rejection, download the QR ticket and a 1080×1920 story card |
+| **Volunteer** | Scan tickets with the phone camera or from a gallery image, see approved and checked-in counts |
+| **Admin** | Everything above, plus: view, search and filter registrations; approve, reject or delete; bulk approve; export CSV, Excel or PDF; edit the event; open or close registration; manage volunteers and admins |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    U[Browser<br/>Next.js app] -->|Google popup| F[Firebase Auth]
-    U -->|REST + Bearer JWT| A[Go API<br/>chi router]
-    A -->|verify ID token<br/>public certs| G[Google certificates]
-    A -->|SQL via pgx| D[(PostgreSQL<br/>AWS RDS)]
-    A -->|presign / head / delete| S[(Private S3 bucket)]
-    U -->|presigned PUT / GET| S
+    B[Browser<br/>Next.js] -->|Google popup| F[Firebase Auth]
+    B -->|REST + Bearer token| A[Express API]
+    A -->|verify ID token| F
+    A -->|SQL| D[(Supabase Postgres)]
+    A -->|signed URLs| S[(Private Supabase Storage)]
+    B -->|upload and view with signed URL| S
 ```
 
-| Layer | Responsibility |
+| Part | Responsibility |
 |---|---|
-| Next.js frontend | UI, client-side validation, route guarding, exports, QR scanning |
-| Go API | Authentication, authorisation, validation, business rules, QR generation |
-| PostgreSQL | Users, events, registrations, upload ownership |
-| S3 | Payment screenshots (private, accessed only through short-lived URLs) |
+| `frontend/` | UI, route guarding, QR scanning, Excel and PDF export |
+| `backend/` | Authentication, permissions, validation, business rules, QR generation |
+| Supabase Postgres | Users, event, registrations, upload ownership |
+| Supabase Storage | Payment screenshots (private bucket) |
 | Firebase | Google identity only |
 
 The frontend can also run **without any backend**, using an in-browser mock (`frontend/lib/mock-backend.ts`).
 
----
-
-## User flows
+## How it works
 
 ### Sign-in
+1. The browser gets an ID token from Firebase through the Google popup.
+2. `POST /auth/login` verifies the token, the verified email and the college domain.
+3. The API creates or updates the user and returns its own session token.
+4. Later requests send `Authorization: Bearer <token>`.
 
-```mermaid
-sequenceDiagram
-    participant B as Browser
-    participant F as Firebase
-    participant A as Go API
-    participant D as Postgres
-    B->>F: Google popup
-    F-->>B: Firebase ID token
-    B->>A: POST /auth/login {id_token}
-    A->>A: Verify signature, aud, iss, exp, provider, email, domain
-    A->>D: Upsert user
-    A-->>B: {token, user}
-    B->>A: Later requests with Authorization: Bearer token
-```
+### Registration
+1. The browser asks `POST /payments/upload-url` for a signed upload URL.
+2. It uploads the JPG or PNG (max 5 MB) straight to Supabase Storage.
+3. It sends the form with the file key to `POST /registrations`.
+4. The API checks that the file exists, has a valid type and size, and belongs to this user.
+5. The registration is saved as `PENDING`.
 
-### Registration and payment upload
-
-```mermaid
-sequenceDiagram
-    participant B as Browser
-    participant A as Go API
-    participant S as S3
-    participant D as Postgres
-    B->>A: POST /payments/upload-url
-    A->>D: Record key and owner
-    A-->>B: {upload_url, key, expires_in}
-    B->>S: PUT file
-    B->>A: POST /registrations {..., payment_s3_key}
-    A->>D: Check key ownership
-    A->>S: HEAD object (exists, type, size)
-    A->>D: Insert registration (PENDING)
-    A-->>B: Registration
-```
-
-### Registration lifecycle
+### Status lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> PENDING: submit
-    PENDING --> APPROVED: admin approves (QR token issued)
-    PENDING --> REJECTED: admin rejects (reason required)
-    REJECTED --> PENDING: student resubmits with a new screenshot
+    PENDING --> APPROVED: admin approves
+    PENDING --> REJECTED: admin rejects with a reason
+    REJECTED --> PENDING: resubmit with a new screenshot
     REJECTED --> APPROVED: admin approves
-    APPROVED --> REJECTED: admin rejects (only if not checked in)
+    APPROVED --> REJECTED: admin rejects (not if checked in)
     APPROVED --> CHECKED_IN: scanned at the door
-    CHECKED_IN --> [*]
 ```
 
-`CHECKED_IN` is not a database status. It is the `checked_in` flag on an `APPROVED` registration.
-
----
+`CHECKED_IN` is not a stored status. It is the `checked_in` flag on an `APPROVED` registration.
 
 ## Tech stack
 
-### Frontend
-
-| Tool | Version | Use |
-|---|---|---|
-| Next.js (App Router, Cache Components) | 16.5.0 | Framework |
-| React | 19.3.1 | UI |
-| TypeScript | 5 | Types |
-| Tailwind CSS | 4.3.3 | Styling |
-| Motion | 15 | Animation |
-| Firebase JS SDK | 13 | Google sign-in |
-| html5-qrcode | 2.3.8 | Camera scanning |
-| qrcode | 1.5.4 | QR images in mock mode |
-| ExcelJS, file-saver | 4.4, 2.0 | Excel export |
-| jsPDF, jspdf-autotable | 4.2, 5.0 | PDF export |
-| pnpm | 12.25.1 | Package manager |
-
-### Backend
-
-| Tool | Use |
+| Area | Tools |
 |---|---|
-| Go 1.25 | Language |
-| chi, cors, httprate | Routing, CORS, rate limiting |
-| pgx v5 | PostgreSQL driver and pool |
-| golang-jwt v5 | Session and Firebase token verification |
-| AWS SDK for Go v2 | S3 |
-| skip2/go-qrcode | QR PNG generation |
-| godotenv | Local `.env` loading |
-
----
+| Frontend | Next.js 16.5 (App Router, Cache Components), React 19, TypeScript, Tailwind CSS 4, Motion |
+| Frontend libraries | Firebase SDK, html5-qrcode, qrcode, ExcelJS, jsPDF, file-saver |
+| Backend | Node.js 22+, Express 5, TypeScript |
+| Backend libraries | pg, firebase-admin, jsonwebtoken, @supabase/supabase-js, express-rate-limit, qrcode, cors |
+| Services | Supabase (Postgres and Storage), Firebase Authentication |
+| Package managers | pnpm (frontend), npm (backend) |
 
 ## Project structure
 
 ```
 .
-├── README.md
 ├── backend/
-│   ├── cmd/server/main.go          # Entry point, graceful shutdown
-│   ├── internal/
-│   │   ├── api/                    # HTTP handlers, middleware, router
-│   │   ├── auth/                   # Firebase verification, session JWT
-│   │   ├── config/                 # Environment loading and validation
-│   │   ├── db/                     # Pool, embedded migrations
-│   │   ├── httpx/                  # JSON helpers, error codes
-│   │   ├── models/                 # Shared structs
-│   │   ├── storage/                # S3 operations
-│   │   └── store/                  # SQL queries
-│   ├── deploy/                     # IAM policy, S3 CORS
-│   ├── .env.example
+│   ├── src/
+│   │   ├── server.ts        # Startup: config, database, storage, Firebase
+│   │   ├── app.ts           # Connects all features. Start reading here
+│   │   ├── features/        # auth, users, events, payments, registrations,
+│   │   │                    # checkin, reports, staff, health
+│   │   ├── middleware/      # Access rules, rate limit, body parsing, errors, logging
+│   │   ├── integrations/    # Firebase, Supabase Storage
+│   │   ├── database/        # Pool, migration runner, repository wiring
+│   │   ├── shared/          # Errors, validation, encryption, cache
+│   │   └── config/          # Environment variables
+│   ├── migrations/          # SQL, applied in order at startup
+│   ├── scripts/             # File import, scan load test
+│   ├── test/                # End-to-end API test
 │   ├── Dockerfile
-│   ├── Makefile
-│   └── go.mod
+│   └── README.md            # Backend notes and data migration from AWS
 └── frontend/
-    ├── app/
-    │   ├── page.tsx                # Home
-    │   ├── login/                  # Sign in
-    │   ├── register/               # Two-step registration
-    │   ├── dashboard/              # Status, QR ticket, story card
-    │   ├── admin/                  # Admin desk
-    │   ├── scan/                   # Door scanner
-    │   ├── layout.tsx
-    │   └── globals.css             # Theme tokens
-    ├── components/
-    │   ├── admin/                  # Registrations, review, event, staff, demo tools
-    │   ├── ui/                     # Shared UI kit and toasts
-    │   └── Navbar, Presenters, Stage, ProtectedRoute, StoryCard, MotionProvider
-    ├── hooks/                      # useAuth, useApi, useEvent, useRegistration
-    ├── lib/                        # api, mock-backend, firebase, config, errors, utils, exporters
-    ├── types/                      # Shared types (snake_case)
-    ├── public/                     # Logos and the payment QR
-    ├── proxy.ts                    # Route guard
-    ├── DESIGN.md
-    └── PRODUCT.md
+    ├── app/                 # Pages: /, login, register, dashboard, admin, scan
+    ├── components/          # admin/, ui/ and shared components
+    ├── hooks/               # useAuth, useApi, useEvent, useRegistration
+    ├── lib/                 # api, mock-backend, firebase, config, errors, exporters
+    ├── types/               # Shared types
+    ├── public/              # Logos and payment QR
+    ├── proxy.ts             # Route guard
+    ├── DESIGN.md            # Design system
+    └── PRODUCT.md           # Product context
 ```
 
----
+In a backend feature, `*.routes.ts` lists URLs and who may call them, `*.controller.ts` handles the request and `*.repository.ts` holds the SQL.
 
 ## Quick start
 
-### Prerequisites
+### Option A: demo mode (frontend only)
 
-| Need | For |
-|---|---|
-| Node.js 22.13+ and pnpm 12.25.1 | Frontend |
-| Go 1.25+ | Backend |
-| PostgreSQL 14+ (local or RDS) | Backend |
-| An AWS S3 bucket | Backend (required even locally) |
-| A Firebase project | Real Google sign-in only |
+Needs Node.js 22+ and pnpm. No database or Firebase.
 
 ```bash
 npm install -g pnpm@12.25.1
-```
-
-### Option A: frontend only (demo mode)
-
-No backend, database or Firebase needed.
-
-```bash
 cd frontend
 cp .env.example .env.local
 pnpm install
 pnpm dev
 ```
 
-Open <http://localhost:3000>.
+Open <http://localhost:3000> and pick a demo account:
 
-| Demo account | Lands on |
+| Account | Lands on |
 |---|---|
 | `student@vitbhopal.ac.in` | `/dashboard` |
 | `volunteer@vitbhopal.ac.in` | `/scan` |
 | `admin@vitbhopal.ac.in` | `/admin` |
 
-On `/admin`, use **Add sample registrations** for test data and **Reset demo data** to wipe it. You can also run `window.__xenithResetMock()` in the browser console.
+In demo mode, data stays in your browser. The admin page has tools to add sample data and reset it.
 
-> Submitting a new registration currently fails in demo mode. See [Known issues](#known-issues).
+### Option B: full stack
 
-### Option B: full stack locally
+You need a **Supabase project** (required even for local development, for file storage) and, for real Google sign-in, a **Firebase project**.
 
-**1. Start PostgreSQL**
+**1. Supabase:** create a project. Copy the Session pooler connection string, project URL and service role key.
 
-```bash
-docker run -d --name xenith-db \
-  -e POSTGRES_USER=xenith -e POSTGRES_PASSWORD=xenith -e POSTGRES_DB=xenith \
-  -p 5432:5432 postgres:16
-```
+**2. Firebase:** enable only the Google provider, add your domains under Authorized domains, and copy the web app config and project ID. No service-account key is needed.
 
-**2. Start the API**
+**3. Backend**
 
 ```bash
 cd backend
-cp .env.example .env
+cp .env.example .env     # fill in the values
+npm install
+npm run dev
+curl localhost:8080/healthz    # {"status":"ok"}
 ```
 
-Minimum local values:
+On startup the API runs migrations, creates the default event, sets up the bootstrap admins and configures the private storage bucket.
 
-```env
-APP_ENV=development
-PORT=8080
-DATABASE_URL=postgres://xenith:xenith@localhost:5432/xenith?sslmode=disable
-JWT_SECRET=replace-with-output-of-openssl-rand-hex-32
-AWS_REGION=ap-south-1
-S3_BUCKET=your-bucket-name
-AWS_ACCESS_KEY_ID=your-key
-AWS_SECRET_ACCESS_KEY=your-secret
-COLLEGE_DOMAIN=vitbhopal.ac.in
-BOOTSTRAP_ADMIN_EMAILS=you@vitbhopal.ac.in
-ALLOWED_ORIGINS=http://localhost:3000
-AUTH_ALLOW_DEMO=true
-```
-
-```bash
-make run
-curl localhost:8080/healthz     # {"status":"ok"}
-```
-
-Migrations run automatically at startup.
-
-**3. Point the frontend at it** (`frontend/.env.local`)
+**4. Frontend** (`frontend/.env.local`)
 
 ```env
 NEXT_PUBLIC_API_URL=http://localhost:8080
 NEXT_PUBLIC_USE_MOCK_API=false
 NEXT_PUBLIC_COLLEGE_DOMAIN=vitbhopal.ac.in
+NEXT_PUBLIC_FIREBASE_API_KEY=
+NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=
+NEXT_PUBLIC_FIREBASE_PROJECT_ID=
+NEXT_PUBLIC_FIREBASE_APP_ID=
 ```
 
 ```bash
@@ -306,586 +188,190 @@ cd frontend
 pnpm dev
 ```
 
-With no Firebase keys, the frontend sends `demo:<email>` tokens, which the API accepts only when `AUTH_ALLOW_DEMO=true`.
+To test without Firebase, leave the Firebase values empty and set `AUTH_ALLOW_DEMO=true` in the backend. Never do this in production.
 
 ### Scripts
 
-| Where | Command | Description |
+| Folder | Command | Purpose |
 |---|---|---|
-| `frontend/` | `pnpm dev` | Development server |
-| `frontend/` | `pnpm build` | Production build |
-| `frontend/` | `pnpm start` | Serve the build |
-| `frontend/` | `pnpm lint` | ESLint |
-| `backend/` | `make tidy` | Resolve Go modules |
-| `backend/` | `make run` | Tidy, load `.env`, run |
-| `backend/` | `make build` | Binary at `bin/xenith-api` |
-| `backend/` | `make vet` | `go vet` |
-| `backend/` | `make docker` | Build the image |
+| `frontend` | `pnpm dev` / `pnpm build` / `pnpm start` | Develop, build, serve |
+| `frontend` | `pnpm lint` | Lint |
+| `backend` | `npm run dev` | Run with auto-reload |
+| `backend` | `npm run build` / `npm start` | Compile and run |
+| `backend` | `npm run typecheck` | Type check |
+| `backend` | `npm test` | End-to-end test |
 
----
+The test is skipped unless `TEST_DATABASE_URL` is set. Use an **empty, throwaway** database, because the test changes data:
+
+```bash
+TEST_DATABASE_URL="postgres://user:pass@localhost:5432/xenith_test?sslmode=disable" npm test
+```
 
 ## Environment variables
 
-### Frontend (`.env.local`)
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `NEXT_PUBLIC_API_URL` | empty | API base URL. Empty means mock mode. |
-| `NEXT_PUBLIC_USE_MOCK_API` | `true` in the example file | `true` forces the mock backend. |
-| `NEXT_PUBLIC_COLLEGE_DOMAIN` | `vitbhopal.ac.in` | Allowed email domain. |
-| `NEXT_PUBLIC_FIREBASE_API_KEY` | empty | Firebase web config. |
-| `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` | empty | Firebase web config. |
-| `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | empty | Firebase web config. |
-| `NEXT_PUBLIC_FIREBASE_APP_ID` | empty | Firebase web config. |
-
-`NEXT_PUBLIC_*` values are public and built into the bundle. Never put secrets in them.
-
-### Backend (`.env`)
+### Backend (`backend/.env`)
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `DATABASE_URL` | Yes | | Postgres URL. Use `sslmode=require` on RDS. |
-| `JWT_SECRET` | Yes | | At least 32 characters. |
-| `S3_BUCKET` | Yes | | Screenshot bucket. |
-| `FIREBASE_PROJECT_ID` | Yes, unless demo auth | | Token audience and issuer. |
-| `APP_ENV` | No | `development` | Set to `production` when deployed. |
-| `PORT` | No | `8080` | Listen port. |
-| `AWS_REGION` | No | `ap-south-1` | Bucket region. |
-| `AWS_ACCESS_KEY_ID` | No | | Local only. Use an IAM role on AWS. |
-| `AWS_SECRET_ACCESS_KEY` | No | | Local only. |
-| `SESSION_TTL_HOURS` | No | `168` | Session lifetime. |
-| `COLLEGE_DOMAIN` | No | `vitbhopal.ac.in` | Allowed email domain. |
-| `BOOTSTRAP_ADMIN_EMAILS` | No | | Comma-separated first admins. |
-| `ALLOWED_ORIGINS` | No | `http://localhost:3000` | CORS origins, no trailing slash. |
-| `TRUST_PROXY` | No | `false` | `true` behind a load balancer. |
-| `AUTH_ALLOW_DEMO` | No | `false` | Local only. Refused when `APP_ENV=production`. |
+| `DATABASE_URL` | Yes | | Postgres connection string |
+| `SUPABASE_URL` | Yes | | Supabase project URL |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes | | Secret key, server only |
+| `JWT_SECRET` | Yes | | At least 32 characters |
+| `ENCRYPTION_KEY` | Yes | | 32 bytes: 64 hex or 44 base64 characters |
+| `FIREBASE_PROJECT_ID` | Yes, unless demo auth | | Verifies sign-in tokens |
+| `APP_ENV` | No | `development` | Set `production` when deployed |
+| `PORT` | No | `8080` | Listen port |
+| `DATABASE_CA_CERT` | No | | Path to the CA file, enables certificate verification |
+| `DB_POOL_MAX` | No | `15` | Maximum database connections |
+| `SUPABASE_BUCKET` | No | `payments` | Screenshot bucket |
+| `SESSION_TTL_HOURS` | No | `168` | Session lifetime |
+| `COLLEGE_DOMAIN` | No | `vitbhopal.ac.in` | Allowed email domain |
+| `BOOTSTRAP_ADMIN_EMAILS` | No | | Comma-separated first admins |
+| `ALLOWED_ORIGINS` | No | `http://localhost:3000` | CORS origins, no trailing slash |
+| `TRUST_PROXY` | No | `false` | `true` behind a proxy or load balancer |
+| `AUTH_ALLOW_DEMO` | No | `false` | Local only; refused when `APP_ENV=production` |
 
----
+Generate secrets with `openssl rand -hex 32`.
 
-## External services setup
+> **Keep `ENCRYPTION_KEY` safe.** Phone numbers and transaction IDs cannot be read again if it is lost or changed.
 
-### Firebase
-1. Create or select a project.
-2. **Authentication → Sign-in method →** enable **Google** only.
-3. **Authentication → Settings → Authorized domains:** add `localhost` and your production domain.
-4. Copy the web app config into the frontend variables.
-5. Copy the project ID into `FIREBASE_PROJECT_ID`.
+### Frontend (`frontend/.env.local`)
 
-No service-account key is needed.
-
-### PostgreSQL on RDS
-1. Create a PostgreSQL 14+ instance with a database named `xenith`.
-2. Allow inbound port 5432 from the API's security group only.
-3. Set `DATABASE_URL=postgres://USER:PASS@HOST:5432/xenith?sslmode=require`.
-
-### S3
-1. Create a bucket with **Block all public access** on and default encryption enabled.
-2. Apply `backend/deploy/s3-cors.json` with your real frontend origin.
-3. Attach `backend/deploy/iam-policy.json` to the API's role, replacing `YOUR-BUCKET`.
-
-Without the CORS rule, browser uploads fail.
-
----
-
-## Frontend guide
-
-### Routes
-
-| Route | Access | Description |
-|---|---|---|
-| `/` | Public | Hero, event facts, how it works |
-| `/login` | Public | Google or demo sign-in |
-| `/register` | Student, admin | Two-step registration |
-| `/dashboard` | Student, admin | Status, ticket, story card |
-| `/admin` | Admin | Registrations, event, staff |
-| `/scan` | Volunteer, admin | Door scanner |
-
-### Access control
-
-1. `proxy.ts` redirects signed-out visitors to `/login?next=...` using routing cookies.
-2. `ProtectedRoute` checks the role in the browser.
-3. **The Go API is the real enforcement point.** The first two are for user experience only.
-
-### Hooks
-
-| Hook | Returns |
+| Variable | Purpose |
 |---|---|
-| `useAuth()` | `user`, `role`, `status`, `hasRole`, sign-in and sign-out functions |
-| `useApi(fetcher, deps, opts)` | `data`, `error`, `loading`, `refresh`, `setData` |
-| `useEvent()` | `event`, `error`, `loading`, `refresh`, `setEvent` |
-| `useRegistration()` | `registration` (`undefined` loading, `null` none) and status flags |
-| `useQrTicket(approved)` | `ticket`, `error`, `loading`, `refresh` |
+| `NEXT_PUBLIC_API_URL` | API base URL. Empty means demo mode |
+| `NEXT_PUBLIC_USE_MOCK_API` | `true` forces demo mode |
+| `NEXT_PUBLIC_COLLEGE_DOMAIN` | Allowed email domain |
+| `NEXT_PUBLIC_FIREBASE_*` | `API_KEY`, `AUTH_DOMAIN`, `PROJECT_ID`, `APP_ID` |
 
-### Calling the API
-
-Always use `api` from `lib/api.ts`, so the same code works with the mock and the real backend.
-
-```ts
-import { api } from "@/lib/api";
-import { getErrorMessage, isApiError, ErrorCode } from "@/lib/errors";
-
-try {
-  await api.registrations.approve(id);
-} catch (err) {
-  if (isApiError(err) && err.code === ErrorCode.NOT_FOUND) {
-    // handle a missing registration
-  }
-  console.error(getErrorMessage(err));
-}
-```
-
-### UI kit (`components/ui/ui.tsx`)
-
-`Button`, `ButtonLink`, `Arrow`, `Container`, `Card`, `CardHeader`, `CardBody`, `PageHeader`, `Label`, `Field`, `Input`, `Select`, `Textarea`, `Badge`, `StatusBadge`, `CheckedInBadge`, `Alert`, `Spinner`, `PageLoader`, `Skeleton`, `EmptyState`, `DetailRow`, `Modal`.
-
-Toasts: `toast.success | error | info | warning(title, description?)`.
-
----
-
-## Backend guide
-
-### Request pipeline
-
-```
-RequestID → RealIP (if TRUST_PROXY) → Recoverer → Timeout (30s) → CORS → Access log
-          → authenticate → role check → handler
-```
-
-- Logs are structured JSON on stdout.
-- The user is re-read from the database on every authenticated request, so role changes apply immediately.
-- The server shuts down gracefully on `SIGINT` or `SIGTERM` (15 seconds).
-
-### Limits and timeouts
-
-| Setting | Value |
-|---|---|
-| Login rate limit | 20 per minute per IP |
-| Upload URL rate limit | 30 per minute per IP |
-| JSON body | 1 MB |
-| Screenshot | 5 MB, JPG or PNG |
-| Upload URL lifetime | 5 minutes |
-| View URL lifetime | 60 seconds |
-| DB pool | 2 to 15 connections |
-| Read / write / idle timeout | 30s / 60s / 120s |
-
----
+All `NEXT_PUBLIC_*` values are visible to users. Never put secrets in them.
 
 ## API reference
 
-Base URL: your API origin. All bodies are JSON. Field names are `snake_case`.
-
-Authenticated requests send:
-
-```
-Authorization: Bearer <session token>
-```
-
-### Endpoints
-
-| Method | Path | Access | Success |
+| Method | Path | Access | Purpose |
 |---|---|---|---|
-| GET | `/healthz` | Public | 200 |
-| POST | `/auth/login` | Public | 200 |
-| GET | `/auth/me` | Signed in | 200 |
-| POST | `/auth/logout` | Signed in | 204 |
-| GET | `/events/current` | Public | 200 |
-| PATCH | `/events/{id}` | Admin | 200 |
-| PATCH | `/events/{id}/registration` | Admin | 200 |
-| POST | `/payments/upload-url` | Signed in | 200 |
-| GET | `/payments/{registrationId}/view-url` | Admin | 200 |
-| POST | `/registrations` | Student, admin | 201 |
-| GET | `/registrations/me` | Signed in | 200 |
-| GET | `/registrations` | Admin | 200 |
-| GET | `/registrations/{id}` | Admin | 200 |
-| PATCH | `/registrations/{id}/approve` | Admin | 200 |
-| PATCH | `/registrations/{id}/reject` | Admin | 200 |
-| DELETE | `/registrations/{id}` | Admin | 204 |
-| POST | `/registrations/bulk-approve` | Admin | 200 |
-| GET | `/qr/me` | Signed in | 200 |
-| POST | `/scan` | Volunteer, admin | 200 |
-| GET | `/scan/stats` | Volunteer, admin | 200 |
-| GET | `/admin/stats` | Admin | 200 |
-| GET | `/admin/export` | Admin | 200 (CSV) |
-| GET | `/admin/volunteers` | Admin | 200 |
-| POST | `/admin/volunteers` | Admin | 201 |
-| DELETE | `/admin/volunteers/{id}` | Admin | 204 |
+| GET | `/healthz` | Public | Health check |
+| GET | `/events/current` | Public | Event details |
+| POST | `/auth/login` | Public | Exchange `id_token` for a session |
+| GET | `/auth/me` | Signed in | Current user |
+| POST | `/auth/logout` | Signed in | Sign out |
+| POST | `/payments/upload-url` | Signed in | Get a signed upload URL |
+| POST | `/registrations` | Student, admin | Register or resubmit |
+| GET | `/registrations/me` | Signed in | Own registration |
+| GET | `/qr/me` | Signed in | Own QR ticket (approved only) |
+| POST | `/scan` | Volunteer, admin | Check in with `qr_token` |
+| GET | `/scan/stats` | Volunteer, admin | Live counts |
+| GET | `/registrations` | Admin | List (`status`, `checked_in`, `search`, `page`, `page_size`) |
+| GET | `/registrations/:id` | Admin | One registration |
+| PATCH | `/registrations/:id/approve` | Admin | Approve |
+| PATCH | `/registrations/:id/reject` | Admin | Reject with `reason` |
+| POST | `/registrations/bulk-approve` | Admin | Approve all pending |
+| DELETE | `/registrations/:id` | Admin | Delete |
+| GET | `/payments/:id/view-url` | Admin | View screenshot (`:id` is the registration ID) |
+| PATCH | `/events/:id` | Admin | Edit event |
+| PATCH | `/events/:id/registration` | Admin | Open or close registration |
+| GET | `/admin/stats` | Admin | Totals |
+| GET | `/admin/export` | Admin | CSV export |
+| GET, POST | `/admin/volunteers` | Admin | List or add staff |
+| DELETE | `/admin/volunteers/:id` | Admin | Remove staff |
 
-### Examples
+**Registration body:** `name`, `reg_number` (like `23BCE10123`), `phone` (10-digit mobile), `stay_type` (`HOSTELLER` or `DAY_SCHOLAR`), `transaction_id` (6–40 characters), `referral` (optional), `payment_s3_key`. The `s3` name is historical; files are in Supabase.
 
-#### `POST /auth/login`
-
-```json
-{ "id_token": "<firebase id token>" }
-```
+**Errors** look like this:
 
 ```json
-{
-  "token": "<session jwt>",
-  "user": { "id": "uuid", "email": "name@vitbhopal.ac.in", "name": "Name", "role": "student" }
-}
+{ "error": { "code": "VALIDATION_ERROR", "message": "Please fix the highlighted fields.", "details": {} } }
 ```
 
-#### `GET /events/current`
+Common codes: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `VALIDATION_ERROR`, `INVALID_DOMAIN`, `REGISTRATION_CLOSED`, `ALREADY_REGISTERED`, `NOT_APPROVED`, `INVALID_QR`, `ALREADY_CHECKED_IN`, `INVALID_STATE`.
 
-```json
-{
-  "id": "uuid",
-  "name": "Xenith 2.0",
-  "description": "A night of stand-up comedy...",
-  "date": "2027-01-23T10:00:00+05:30",
-  "venue": "Auditorium, AB-1",
-  "price": 199,
-  "registration_open": true,
-  "payment_info": "Pay ₹199 via UPI to dsc@upi and upload the screenshot."
-}
-```
-
-#### `PATCH /events/{id}`
-
-Partial update. Only the keys you send change.
-
-| Field | Rule |
-|---|---|
-| `name` | Required text, max 80 |
-| `venue` | Required text, max 120 |
-| `date` | RFC 3339 |
-| `price` | Whole number, 0 to 1,000,000 |
-| `description` | Max 1000, nullable |
-| `payment_info` | Max 500, nullable |
-
-#### `PATCH /events/{id}/registration`
-
-```json
-{ "registration_open": false }
-```
-
-#### `POST /payments/upload-url`
-
-```json
-{ "file_name": "pay.png", "content_type": "image/png", "size": 183245 }
-```
-
-```json
-{ "upload_url": "https://...", "key": "payments/<event>/<user>/<random>.png", "expires_in": 300 }
-```
-
-#### `POST /registrations`
-
-```json
-{
-  "name": "Riya Sharma",
-  "reg_number": "23BCE10123",
-  "phone": "9876543210",
-  "stay_type": "HOSTELLER",
-  "transaction_id": "123456789012",
-  "payment_s3_key": "payments/<event>/<user>/<random>.png"
-}
-```
-
-| Field | Server rule |
-|---|---|
-| `name` | 2 to 80 characters |
-| `reg_number` | `^[0-9]{2}[A-Z]{2,4}[0-9]{4,6}$` after removing spaces and uppercasing |
-| `phone` | 10 digits starting 6 to 9; `+91`, `91` or `0` prefix is removed |
-| `stay_type` | `HOSTELLER` or `DAY_SCHOLAR` |
-| `transaction_id` | 6 to 40 characters (the web form also requires alphanumeric) |
-| `payment_s3_key` | Issued to this user, present in S3, JPG or PNG, 5 MB or less |
-
-#### `GET /registrations`
-
-| Query | Values | Default |
-|---|---|---|
-| `status` | `PENDING`, `APPROVED`, `REJECTED`, `ALL` | all |
-| `search` | Matches name, email, reg number, phone, transaction ID | |
-| `checked_in` | `true`, `false` | any |
-| `page` | 1 or more | 1 |
-| `page_size` | 1 to 100 | 20 |
-
-```json
-{ "items": [], "total": 0, "page": 1, "page_size": 20 }
-```
-
-#### `PATCH /registrations/{id}/reject`
-
-```json
-{ "reason": "Screenshot is unclear or cropped." }
-```
-
-The reason is required, with a maximum of 300 characters.
-
-#### `POST /registrations/bulk-approve`
-
-```json
-{ "approved": 42 }
-```
-
-#### `GET /qr/me`
-
-```json
-{ "qr_token": "<token>", "image": "data:image/png;base64,..." }
-```
-
-#### `POST /scan`
-
-```json
-{ "qr_token": "<token>" }
-```
-
-```json
-{ "registration": { }, "checked_in_at": "2027-01-23T04:35:00Z" }
-```
-
-#### `GET /scan/stats`
-
-```json
-{ "checked_in": 120, "approved": 540 }
-```
-
-#### `GET /admin/stats`
-
-```json
-{ "total": 600, "pending": 40, "approved": 540, "rejected": 20, "checked_in": 120 }
-```
-
-#### `GET /admin/export?status=APPROVED`
-
-CSV columns:
-
-```
-id,name,email,reg_number,phone,stay_type,transaction_id,status,checked_in,checked_in_at,created_at
-```
-
-#### `POST /admin/volunteers`
-
-```json
-{ "email": "name@vitbhopal.ac.in", "role": "volunteer" }
-```
-
-`role` is `volunteer` or `admin`. A volunteer can be promoted to admin this way.
-
-### Errors
-
-```json
-{
-  "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Please fix the highlighted fields.",
-    "details": { "phone": "Enter a 10-digit mobile number." }
-  }
-}
-```
-
-| Code | Typical status | Meaning |
-|---|---|---|
-| `UNAUTHORIZED` | 401 | Missing or expired session |
-| `FORBIDDEN` | 403 | Role not allowed |
-| `NOT_FOUND` | 404, 405 | Missing resource or wrong method |
-| `VALIDATION_ERROR` | 400 | Invalid input |
-| `INVALID_DOMAIN` | 400, 403 | Not a college email |
-| `REGISTRATION_CLOSED` | 403 | Registration is off |
-| `ALREADY_REGISTERED` | 409 | Duplicate user or registration number |
-| `NOT_APPROVED` | 403, 409 | Ticket not valid yet |
-| `INVALID_QR` | 404 | Unknown ticket |
-| `ALREADY_CHECKED_IN` | 409 | Ticket already used |
-| `INVALID_STATE` | 409 | Action not allowed now |
-| `UNKNOWN_ERROR` | 500, 503 | Server or database failure |
-
-The frontend also uses `NETWORK_ERROR` and `UPLOAD_FAILED`. Rate-limited requests return HTTP 429.
-
----
+**Rate limits** (per IP, per minute): login 20, upload URL 30, register 5, own registration 15, QR ticket 10.
 
 ## Database
 
-```mermaid
-erDiagram
-    USERS ||--o{ REGISTRATIONS : makes
-    EVENTS ||--o{ REGISTRATIONS : receives
-    USERS ||--o{ UPLOADS : owns
-    USERS {
-        uuid id PK
-        text email UK
-        text name
-        text role
-        text photo_url
-        text firebase_uid UK
-        timestamptz created_at
-    }
-    EVENTS {
-        uuid id PK
-        text name
-        text description
-        timestamptz date
-        text venue
-        int price
-        boolean registration_open
-        text payment_info
-    }
-    UPLOADS {
-        text key PK
-        uuid user_id FK
-        text content_type
-        bigint size
-        timestamptz created_at
-    }
-    REGISTRATIONS {
-        uuid id PK
-        uuid user_id FK
-        uuid event_id FK
-        text name
-        text email
-        text reg_number
-        text phone
-        text stay_type
-        text transaction_id
-        text payment_s3_key UK
-        text status
-        text reject_reason
-        text qr_token UK
-        boolean checked_in
-        timestamptz checked_in_at
-    }
-```
-
-### Integrity rules
-- One registration per user per event.
-- One active (not rejected) registration per registration number per event.
-- A screenshot key can be used by only one registration.
-- QR tokens are unique.
-
-### Migrations
-
-| File | Change |
+| Table | Holds |
 |---|---|
-| `001_init.sql` | Tables, indexes, seed event |
-| `002_stay_type_txn.sql` | Adds `stay_type` and `transaction_id` |
-| `003_drop_year_branch.sql` | Removes `year` and `branch` |
+| `users` | Email, name, role (`student`, `volunteer`, `admin`) |
+| `events` | Name, date, venue, price, registration switch. The oldest row is the current event |
+| `uploads` | Which user owns which uploaded file |
+| `registrations` | Student details, screenshot key, status, QR token, check-in |
+| `schema_migrations` | Applied migrations |
 
-Migrations are embedded in the binary, applied once each in name order under an advisory lock. To add one, create `004_description.sql`. Never edit an applied migration.
+Rules enforced by the database: one registration per user per event, one active registration per registration number, and unique QR tokens and screenshot keys.
 
-The API treats the oldest event row as the current event.
-
----
+To change the schema, add a new numbered file in `backend/migrations/`. Do not edit applied ones.
 
 ## Security
 
-| Area | Measure |
-|---|---|
-| Identity | RS256 verification against Google certificates; checks audience, issuer, expiry, provider and verified email |
-| Domain | Enforced by the API at login |
-| Sessions | HS256 JWT signed with `JWT_SECRET` |
-| Authorisation | Role checked server-side from the database |
-| Files | Private bucket, presigned URLs, ownership check, `HEAD` validation |
-| Check-in | A single atomic `UPDATE ... WHERE checked_in = false` |
-| QR tokens | Random, never included in registration responses |
-| Exports | Formula-injection escaping on name and transaction ID |
-| SQL | Parameterised queries, escaped `LIKE` input |
-| Redirects | Only same-site `next` paths |
+- The **API enforces all permissions**. `proxy.ts` and `ProtectedRoute` only improve the user experience.
+- Only verified Google accounts on the college domain can sign in.
+- Phone numbers and transaction IDs are encrypted with AES-256-GCM.
+- Screenshots are private; admin view links expire after 60 seconds.
+- Row Level Security blocks direct access to tables through Supabase's public key.
+- Check-in is a single atomic update, so two simultaneous scans admit only one person.
+- CSV export guards against spreadsheet formula injection.
 
-**Good to know**
-- The upload URL does not sign content type or length. Both are checked when the registration is submitted.
-- Logout discards the token on the client. Rotating `JWT_SECRET` signs everyone out.
-- The session token is stored in `localStorage`, so avoid adding untrusted scripts.
-- Removing a bootstrap admin lasts only until the next restart or sign-in unless you also remove the email from `BOOTSTRAP_ADMIN_EMAILS`.
-- Never commit `.env` or `.env.local`.
+Never commit `.env` files or the service role key.
 
----
+## Deployment
 
-## Design system
+**Backend:** any Node or Docker host (Render, Railway, Fly.io).
 
-**"Neon Late Show"**: a comedy club after dark. Full rules are in [`frontend/DESIGN.md`](frontend/DESIGN.md), product context in [`frontend/PRODUCT.md`](frontend/PRODUCT.md).
-
-> **Important:** `paper` is the **dark background** and `ink` is the **light text**.
-
-| Token | Hex | Use |
-|---|---|---|
-| `paper` | `#0f0a12` | Page background |
-| `surface` | `#170f1c` | Cards, inputs |
-| `ink` | `#f7efe4` | Primary text |
-| `muted` | `#a796ab` | Secondary text |
-| `neon` | `#ff3e9a` | The primary action |
-| `spot` | `#ffc46b` | Highlights, pending |
-| `success` | `#63f2c4` | Approved |
-| `signal` | `#ff6b5a` | Errors, rejected |
-
-| Font | Use |
-|---|---|
-| Big Shoulders | Display and neon lettering |
-| Bricolage Grotesque | Body text |
-| Geist Mono | IDs and codes |
-
-Rules of thumb:
-- One neon button per view.
-- Status is shown by form as well as colour: solid, dashed, struck through.
-- QR codes are always black on white.
-- Presenter logos are used exactly as supplied.
-
----
-
-
-
-
+```bash
+cd backend
+docker build -t xenith-api .
+docker run --env-file .env -p 8080:8080 xenith-api
 ```
 
+Set `APP_ENV=production`, `AUTH_ALLOW_DEMO=false`, `TRUST_PROXY=true` and `ALLOWED_ORIGINS` to your frontend URL. Host the API in the same region as Supabase.
 
-### Frontend (Vercel)
-1. Import the repository and set the root directory to `frontend`.
-2. Add the `NEXT_PUBLIC_*` variables.
-3. Set `NEXT_PUBLIC_USE_MOCK_API=false`.
-4. Add the deployed domain to Firebase, S3 CORS and `ALLOWED_ORIGINS`.
-
----
+**Frontend:** deploy `frontend/` to Vercel (set it as the root directory). Add the variables, set `NEXT_PUBLIC_USE_MOCK_API=false`, and rebuild after any change. The build downloads Google Fonts, so it needs internet access.
 
 ## Event-day checklist
 
-- [ ] Confirm date, time, venue and fee in the admin desk.
-- [ ] Replace `public/payment/qrcode.png` with the verified payment QR and test it with a small payment.
-- [ ] Make sure every price shown in the app matches.
-- [ ] Add all volunteers in the Staff tab.
-- [ ] Test the scanner on the actual phones, over HTTPS (cameras need a secure context).
-- [ ] Scan one test ticket twice and confirm the second is denied.
+- [ ] Confirm date, time, venue and fee in the admin page.
+- [ ] Replace `frontend/public/payment/qrcode.png` with the verified payment QR and test a small payment.
+- [ ] Update the payment instructions; the seeded text uses a placeholder UPI ID (`dsc@upi`).
+- [ ] Add all volunteers.
+- [ ] Test scanning on real phones over HTTPS.
+- [ ] Scan a test ticket twice and confirm the second is refused.
 - [ ] Export the approved list as an offline backup.
-- [ ] Check rate limits against campus Wi-Fi, where many users may share one IP.
-- [ ] Close registration when seats run out.
-
----
+- [ ] Test the rate limits on campus Wi-Fi.
 
 ## Troubleshooting
 
-| Symptom | Likely cause and fix |
+| Problem | Check |
 |---|---|
-| Server exits at start | A required variable is missing. The log lists which. |
-| `cannot reach database` | Check `DATABASE_URL`, `sslmode` and the security group. |
-| Upload fails with status 0 | S3 CORS does not include your exact origin. |
-| Upload fails with 403 | Wrong region, bucket or IAM policy. |
-| Browser CORS error from API | Add the origin to `ALLOWED_ORIGINS`, with no trailing slash. |
-| Google popup `unauthorized-domain` | Add the domain in Firebase Authentication settings. |
-| Redirect loop to `/login` | Clear site cookies and local storage. |
-| App shows sample data in production | `NEXT_PUBLIC_API_URL` is empty or mock mode is on. Rebuild after changing it. |
-| Camera unavailable | Allow permission and use HTTPS or `localhost`. |
+| API exits at startup | The log names the missing or invalid variable |
+| Database connection fails | Use the Session pooler string and check the password |
+| CORS error | Exact frontend origin in `ALLOWED_ORIGINS` |
+| Google `unauthorized-domain` | Add the domain in Firebase |
+| Sample data appears in production | API URL is empty or mock mode is on |
+| Camera not working | Allow permission; use HTTPS or `localhost` |
+| `429 Too many requests` | Rate limit reached; check `TRUST_PROXY` behind a proxy |
+| `503 Server is busy` | Database pool is full; check `DB_POOL_MAX` |
 
----
+## Known limitations
 
+- **Duplicate UPI transaction IDs are not blocked** by the real API (the demo mock does block them). Admins should check for reused IDs while reviewing.
+- **Shared Wi-Fi can hit rate limits**, because many students may share one IP. Only 5 registration attempts per minute are allowed per IP.
+- Routing cookies last 1 day while the API session lasts 7 days by default.
+- Caches and rate limits are kept in memory, so they are separate on each server instance.
+- Uploaded screenshots that are never submitted are not cleaned up automatically.
+- `frontend/PRODUCT.md` and some code comments still mention the earlier Go and S3 setup. The current backend is TypeScript with Supabase.
 
 ## Contributing
 
 1. Create a branch: `git checkout -b feat/short-name`.
 2. Run `pnpm lint` and `pnpm build` in `frontend/`.
-3. Run `make vet` and `make build` in `backend/`.
-4. Keep `types/index.ts`, the Go models and the mock backend in step.
-5. Treat the UI kit's exports and props as a contract.
+3. Run `npm run typecheck` and `npm test` in `backend/`.
+4. Keep `frontend/types`, the API responses, error codes and the mock backend in step.
+5. Open a pull request explaining the change and how you tested it.
 
-6. Open a pull request describing the change and how you tested it.
+## Team
 
----
-
-
-
----
+Built by DSC, VIT Bhopal. Original frontend ownership: **Nikhil** (foundation, auth, home), **Shresth** (student journey), **Aarush** (admin and scanner).
 
 ## License
 
-No license file is included in this repository. Contact the DSC, VIT Bhopal maintainers before reusing the code or brand assets.
-
----
-
-<p align="center">Built by DSC, the Data Science Club of VIT Bhopal.<br></p>
+No license file is included. Ask the DSC maintainers before reusing the code or brand assets.

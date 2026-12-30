@@ -1,110 +1,100 @@
-# Xenith 2.0 backend (Go)
+# Xenith 2.0 backend (TypeScript + Express)
 
-REST API for the Xenith 2.0 frontend: Go + chi, PostgreSQL on AWS RDS, private S3 bucket for payment
-screenshots, Firebase **Google-only** sign-in restricted to `@vitbhopal.ac.in`.
+Express 5, Supabase (Postgres + private Storage), Firebase Google sign-in. Same endpoints,
+JSON shapes and error codes as the Go version. Needs Node 22+.
 
-It implements exactly the endpoints, JSON shapes and error codes the frontend already uses
-(`lib/api.ts`, `lib/errors.ts`, `types/index.ts`), so turning off mock mode is the only frontend change.
-
-## How it fits together
-
+## Folder structure
 ```
-Browser ── Google popup (Firebase) ──> Firebase ID token
-   │                                         │
-   └── POST /auth/login {id_token} ──────────┘
-         API verifies the token (RS256, Google certs, aud/iss/exp, provider=google.com,
-         email_verified, email ends with @vitbhopal.ac.in) -> upserts user -> returns its own
-         session JWT. Every later call sends  Authorization: Bearer <session JWT>.
-
-Upload:  POST /payments/upload-url -> presigned S3 PUT (JPG/PNG, <=5 MB, type+length signed)
-         browser PUTs straight to S3 -> POST /registrations {payment_s3_key}
-         API checks the key belongs to that user and HEADs S3 (exists, image, size).
-View:    admin GET /payments/:id/view-url -> 60 s presigned GET. The bucket is never public.
-Check-in: POST /scan is one atomic UPDATE ... WHERE checked_in=false, so a ticket works once,
-          even if two volunteers scan at the same instant.
+src/
+  server.ts            starts the app (config, database, storage, Firebase)
+  app.ts               plugs every feature into Express. Start reading here
+  features/
+    auth/              sign-in, current user, session tokens
+    users/             user records
+    events/            event details, open/close registration
+    payments/          screenshot upload and view links
+    registrations/     register, list, approve, reject, delete
+    checkin/           student QR, door scanning, live counter
+    reports/           admin stats and CSV export
+    staff/             add/remove volunteers and admins
+    health/            /healthz
+  middleware/          access rules, rate limit, body parsing, logging, error handling
+  integrations/        Firebase and Supabase Storage
+  database/            connection, migrations runner, repository wiring
+  shared/              errors, validation, encryption, cache
+  config/              environment variables
+  types/               Express type additions
+migrations/            SQL files, applied in order at startup
+scripts/               file import, scan load test
+test/                  end-to-end test
 ```
-
-Roles (student / volunteer / admin) live in Postgres and are re-read on every request, so removing
-someone from staff takes effect immediately. Admin-added emails get their role on first Google sign-in.
-
-## Endpoints
-
-| Method | Path | Who |
-|---|---|---|
-| POST | `/auth/login` | public (rate limited) |
-| GET | `/auth/me`, POST `/auth/logout` | signed in |
-| GET | `/events/current` | public |
-| PATCH | `/events/:id`, `/events/:id/registration` | admin |
-| POST | `/payments/upload-url` | signed in |
-| GET | `/payments/:registrationId/view-url` | admin |
-| POST | `/registrations` | student |
-| GET | `/registrations/me`, `/qr/me` | signed in |
-| GET | `/registrations`, `/registrations/:id` | admin |
-| PATCH | `/registrations/:id/approve`, `/registrations/:id/reject` | admin |
-| DELETE | `/registrations/:id` | admin |
-| POST | `/scan`, GET `/scan/stats` | volunteer, admin |
-| GET | `/admin/stats`, `/admin/export?status=` (CSV) | admin |
-| GET/POST/DELETE | `/admin/volunteers` | admin |
-| GET | `/healthz` | public |
-
-Errors are `{"error":{"code","message","details"}}`; validation errors put `field -> message` in `details`.
+Inside a feature: `*.routes.ts` lists the URLs and who may call them, `*.controller.ts` handles
+the request, `*.repository.ts` holds the SQL. To trace a bug, start at the URL in the routes file.
 
 ## Setup
-
-### 1. Firebase (Google login only)
-1. Firebase console > create/select a project > **Authentication > Sign-in method > Google > Enable**
-   (leave every other provider off).
-2. **Authentication > Settings > Authorized domains**: add your frontend domain (and `localhost`).
-3. Project settings > General: copy the **Project ID** -> `FIREBASE_PROJECT_ID`, and the web app keys ->
-   the frontend's `NEXT_PUBLIC_FIREBASE_*`.
-No service-account key is needed: the API verifies tokens against Google's public certificates.
-
-### 2. RDS PostgreSQL
-Create a PostgreSQL 14+ instance, a database `xenith` and a user. Allow inbound 5432 from the API's
-security group only. Set `DATABASE_URL=postgres://USER:PASS@HOST:5432/xenith?sslmode=require`.
-Tables are created automatically on startup (`internal/db/migrations`, run under an advisory lock).
-
-### 3. S3
-1. Create a bucket (Block all public access = ON, default encryption on).
-2. Apply `deploy/s3-cors.json` (set your real frontend origin). Without CORS the browser PUT fails.
-3. Give the API an IAM role/user with `deploy/iam-policy.json` (edit the bucket name).
-4. Optional lifecycle rule: nothing is needed for correctness; orphaned uploads are tiny.
-
-### 4. Run
+1. **Supabase**: create a project. Copy the Session pooler connection string, the project URL and the
+   service role key into `.env`.
+2. **Firebase**: Authentication > Sign-in method > enable Google only; add your frontend domain under
+   Authorized domains; copy the Project ID. No service-account key is needed.
+3. Run:
 ```bash
-cp .env.example .env      # fill it in
-make tidy                 # downloads dependencies, writes go.sum (needs internet)
-make run                  # or: docker build -t xenith-api . && docker run --env-file .env -p 8080:8080 xenith-api
+cp .env.example .env   # fill it in
+npm install
+npm run build
+npm start          # or: npm run dev
 curl localhost:8080/healthz
 ```
-Local without Firebase: `docker compose up -d db`, set `AUTH_ALLOW_DEMO=true` and the compose
-`DATABASE_URL` (`postgres://xenith:xenith@localhost:5432/xenith?sslmode=disable`). The server refuses
-`AUTH_ALLOW_DEMO=true` when `APP_ENV=production`.
+On startup it creates the tables, turns on Row Level Security (so the public anon key cannot read them)
+and creates the private `payments` bucket (JPG/PNG, max 5 MB).
 
-### 5. Point the frontend at it (`.env.local`)
+## Moving existing data from AWS
+Keep the same `ENCRYPTION_KEY`. Do this while the old server is stopped, after the new one has started once.
+```bash
+pg_dump "$RDS_URL" --data-only --no-owner -t public.users -t public.events -t public.uploads -t public.registrations -f data.sql
+psql "$SUPABASE_DB_URL" -c "TRUNCATE users, events, uploads, registrations"   # NEW database only: removes seed rows
+psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 --single-transaction -f data.sql
+aws s3 sync s3://YOUR-BUCKET/payments ./s3-dump/payments
+npx tsx scripts/import-files.ts ./s3-dump
 ```
-NEXT_PUBLIC_API_URL=https://api.your-domain.com
-NEXT_PUBLIC_USE_MOCK_API=false
-NEXT_PUBLIC_COLLEGE_DOMAIN=vitbhopal.ac.in
-NEXT_PUBLIC_FIREBASE_API_KEY=...
-NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=...
-NEXT_PUBLIC_FIREBASE_PROJECT_ID=...
-NEXT_PUBLIC_FIREBASE_APP_ID=...
+
+## Endpoints
+| Method | Path | Who |
+|---|---|---|
+| POST | /auth/login | public |
+| GET / POST | /auth/me, /auth/logout | signed in |
+| GET | /events/current, /healthz | public |
+| PATCH | /events/:id, /events/:id/registration | admin |
+| POST | /payments/upload-url | signed in |
+| GET | /payments/:id/view-url | admin |
+| POST | /registrations | student, admin |
+| GET | /registrations/me, /qr/me | signed in |
+| GET | /registrations, /registrations/:id | admin |
+| PATCH | /registrations/:id/approve, /registrations/:id/reject | admin |
+| POST | /registrations/bulk-approve | admin |
+| DELETE | /registrations/:id | admin |
+| POST / GET | /scan, /scan/stats | volunteer, admin |
+| GET | /admin/stats, /admin/export | admin |
+| GET / POST / DELETE | /admin/volunteers | admin |
+
+## Differences from the Go version
+- Upload URLs last 2 hours (fixed by Supabase), not 5 minutes. Type and size limits are enforced by the bucket.
+- Admin search now matches phone and transaction ID (the Go SQL filtered those matches out).
+- Rate-limit responses are JSON.
+
+## QR scanning under load
+- One atomic UPDATE per ticket, so simultaneous scans of one ticket let exactly one person in.
+- On scan routes the staff user is cached for 5 s. Removing someone clears it on that server instance;
+  with several instances, the others catch up within 5 s.
+- The scan counter runs at most one COUNT query per second.
+- A busy database returns 503 with Retry-After; the scanner should retry.
+- Throughput depends mostly on distance to the database: host the API in the same region as Supabase,
+  and set DB_POOL_MAX to match your pooler size. Test your deployment with `scripts/load-scan.ts`.
+
+## Deploy
+Any Node or Docker host (Render, Railway, Fly.io...). Set `APP_ENV=production`, `TRUST_PROXY=true`.
+
+## Tests
+```bash
+TEST_DATABASE_URL=postgres://user:pass@localhost:5432/empty_test_db?sslmode=disable npm test
 ```
-Add the frontend origin to `ALLOWED_ORIGINS` on the API.
-
-### First admin
-Put your email in `BOOTSTRAP_ADMIN_EMAILS`; you become admin on first Google sign-in. After that,
-add volunteers and other admins from the Staff tab.
-
-## Deploying
-The Docker image is a small static binary. Run it on ECS Fargate, App Runner or EC2 behind HTTPS
-(ALB or App Runner's built-in TLS), attach the IAM role, put secrets in Secrets Manager/SSM, set
-`APP_ENV=production` and `TRUST_PROXY=true`.
-
-## Notes
-- Never commit `.env`. Rotate `JWT_SECRET` to sign everyone out.
-- Sessions are stateless JWTs (7 days); logout clears the client token.
-- Dependencies are resolved with `go mod tidy` (no `go.sum` is bundled).
-- Layout: `cmd/server` (entry), `internal/api` (handlers), `internal/store` (SQL), `internal/auth`
-  (Firebase verify + sessions), `internal/storage` (S3), `internal/db` (pool + migrations).
+Use an empty throwaway database: the test writes and changes data.

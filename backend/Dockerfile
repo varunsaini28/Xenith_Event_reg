@@ -1,10 +1,18 @@
-FROM golang:1.24-alpine AS build
-WORKDIR /src
-COPY . .
-RUN go mod tidy && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/xenith-api ./cmd/server
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
 
-FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /out/xenith-api /xenith-api
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY --from=build /app/dist ./dist
+COPY migrations ./migrations
+USER node
 EXPOSE 8080
-USER nonroot:nonroot
-ENTRYPOINT ["/xenith-api"]
+CMD ["node", "dist/server.js"]
